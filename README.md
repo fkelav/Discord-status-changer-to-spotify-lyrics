@@ -126,4 +126,4 @@ The console executable is created at `dist\SpotifyDiscordStatus.exe`. The CI wor
 
 ## License
 
-See [LICENSE](LICENSE).
+[MIT](LICENSE).
