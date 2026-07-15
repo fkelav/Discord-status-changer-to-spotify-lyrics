@@ -1,176 +1,129 @@
-# Spotify → Discord Status
+# Spotify to Discord Lyrics Status
 
-Syncs your Spotify playback to your Discord custom status in real time, showing the current lyric line as it plays.
+This command-line app follows the item playing in Spotify and publishes locally timed lyrics to your Discord **custom status**. It keeps the original Start / Settings / Exit workflow and the existing source entry command:
 
----
-
-## Download
-
-**No Python required — just download and run.**
-
-👉 **[Download the latest .exe from Releases](https://github.com/fkelav/Discord-status-changer-to-spotify-lyrics/releases/latest)**
-
-
----
-
-## What it does
-
-- Fetches synced lyrics (with real timestamps) so your status updates line by line as the song plays
-- Falls back to plain lyrics spread evenly across the song duration if synced lyrics aren't available
-- Falls back to `Song — Artist` if no lyrics are found at all
-- Detects pauses and shows a ⏸ status without drifting the position
-- Detects when you seek in a song and jumps to the correct lyric
-- Prefetches lyrics for the next queued song in the background so track changes are instant
-- Picks an emoji based on the detected mood of the lyrics (happy, sad, angry, romantic, chill, hype, neutral)
-- Renders your current album art as pixel art directly in the terminal using ANSI true colour
-
----
-
-## Requirements
-
-**Option A — just use the exe** (recommended)
-
-Download the `.exe` from the [Releases page](https://github.com/fkelav/Discord-status-changer-to-spotify-lyrics/releases/latest). No Python, no installs, just run it.
-
-**Option B — run from source**
-
-Python 3.10 or newer, then:
-
-```
-pip install spotipy requests syncedlyrics Pillow
+```powershell
+python spotify_discord_status.py
 ```
 
-> `Pillow` is required for album art rendering. The script will run without it but album art will be disabled.
+Windows source and executable use are the primary workflows. The source is also kept portable to Linux and macOS.
 
----
+## Important Discord account risk
 
-## Setup
+This project intentionally uses a Discord **user token** and the custom-status settings endpoint. It is a self-bot-like automation workflow, not Rich Presence. Discord may treat it as a Terms-of-Service violation and may restrict or terminate the account.
 
-You still need a Spotify app and your Discord token regardless of whether you use the exe or the script.
+The app starts without an acknowledgement prompt. Read and understand this warning before using it; removing a prompt does not make the workflow safe or approved by Discord.
 
-### 1. Spotify app
+## Install and run from source
 
-Go to [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) and create an app (or use an existing one).
+Python 3.11 or newer is required.
 
-- Copy your **Client ID** and **Client Secret**
-- Under **Redirect URIs** add exactly: `http://127.0.0.1:23435/callback`
-- Save the settings
+```powershell
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.lock
+python -m pip install -e . --no-deps
+python spotify_discord_status.py
+```
 
-> **Note:** Spotify no longer allows `localhost` as a redirect URI as of 2025. Use `127.0.0.1` instead — it points to the same place.
+On Linux/macOS, activate with `source .venv/bin/activate` and use `python3` where needed.
 
-### 2. Discord user token
+In **Settings**, enter:
 
-> ⚠️ Using a user token (self-bot) violates Discord's Terms of Service. Use at your own risk.
+1. Spotify Client ID
+2. Spotify Client Secret
+3. Spotify Redirect URI (default: `http://127.0.0.1:23435/callback`)
+4. Discord user token
 
-To get your token:
+Secret fields use hidden terminal input and are always displayed as `********`. Add the exact redirect URI to the Spotify developer application. Spotify authorization is opened by Spotipy on first start.
 
-1. Open Discord in a browser
-2. Open DevTools (F12) → Network tab
-3. Reload the page, find any request to `discord.com/api`
-4. Look in the request headers for `Authorization` — that value is your token
+## Behavior
 
-### 3. First run
+- Playback is modeled explicitly as `ACTIVE`, `PAUSED`, `IDLE`, or `ERROR`.
+- Tracks, podcast episodes, and local items are identified where Spotify supplies enough metadata. Lyrics lookup is limited to suitable non-local tracks; other items receive a title/artist fallback.
+- A paused item change is recognized immediately. Paused status text uses the new item.
+- A valid Spotify “nothing playing” response becomes `IDLE` and clears Discord. A polling/network failure becomes `ERROR`; it does not pretend playback ended, and already-loaded lyrics continue using the local monotonic clock.
+- Discord updates go through one managed worker. Pending status changes coalesce so the latest update wins. Clear operations stay serialized behind any in-flight request and must be acknowledged before cleanup is reported.
+- Any HTTP 2xx response counts as success. Authentication/permission failures, rate limits, malformed rate-limit data, timeouts, connection errors, and unexpected worker errors are handled without logging tokens, headers, response bodies, or status text.
+- Retry uses bounded exponential backoff. A valid Discord `retry_after` (maximum 60 seconds) takes precedence. The worker is monitored and restarted if it exits unexpectedly.
+- Lyrics and artwork use bounded worker pools. Duplicate work is suppressed, and results are used only for the item that requested them.
+- The Spotify queue lookup is asynchronous. It runs once per track after playback reaches 10 seconds, then prefetches lyrics for the next queued item.
+- The lyrics cache is a bounded 128-entry LRU with `FETCHING`, `READY`, and `MISS` states. A miss is retried once after 2 seconds and expires after 5 minutes.
+- LRC parsing supports whole or fractional seconds, multiple timestamps on one line, standard metadata, and global offsets. LrcLib results are deduplicated and scored by normalized artist/title/duration. Plain lyrics remain separate and are safely timed only for display; they are also used for word-boundary mood detection.
 
-Run the exe (or `python spotify_discord_status.py` from source).
+## Credential storage and migration
 
-On first launch it will open the Settings menu automatically. Enter your Spotify Client ID, Client Secret, Redirect URI, and Discord token.
+The versioned JSON config retains the original keys:
 
-Config is saved to `%APPDATA%\SpotifyDiscordStatus\config.json` on Windows.
+```json
+{
+  "schema_version": 1,
+  "SPOTIPY_CLIENT_ID": "...",
+  "SPOTIPY_CLIENT_SECRET": "...",
+  "SPOTIPY_REDIRECT_URI": "http://127.0.0.1:23435/callback",
+  "DISCORD_TOKEN": "..."
+}
+```
 
----
+Storage locations:
 
-## Main menu
+| Platform | Directory |
+|---|---|
+| Windows | `%APPDATA%\SpotifyDiscordStatus` |
+| macOS | `~/Library/Application Support/SpotifyDiscordStatus` |
+| Linux | `$XDG_CONFIG_HOME/SpotifyDiscordStatus` or `~/.config/SpotifyDiscordStatus` |
 
-On launch you'll see a menu with three options:
+`config.json`, the Spotipy `.cache`, and rotating logs live in that directory. An old valid unversioned config is automatically migrated without changing credential values. The rewrite uses a temporary backup, writes and `fsync`s a temp file, atomically replaces the destination, applies permissions, and restores the original if that final step fails. A valid legacy root config is moved only after the destination validates. Older `risk_acknowledgement` state is removed during validation; startup remains noninteractive and the account-risk warning above remains authoritative.
 
-| Option | Action |
-|--------|--------|
-| `[1] Start` | Begin syncing lyrics to Discord |
-| `[2] Settings` | Update individual tokens or all at once |
-| `[3] Exit` | Quit |
+The config is hardened to user-only access (`0600` on POSIX; inheritance removed and the current Windows user granted full control through `icacls`). **This is still plaintext, not encryption.** Any process running as the same OS user may be able to read the Spotify secret and Discord token. Rotate credentials immediately if the file, logs, machine, or account may be compromised.
 
----
+## Logs
 
-## Files
+Logs are UTF-8 and rotate at 1 MB with two backups (three files total). Full lyric text, tokens, authorization headers, private Discord responses, and request payloads are not logged by default. Filesystem and logging setup happens only when the application starts, so importing components in tests or other programs has no runtime side effects.
 
-| File | Purpose |
-|------|---------|
-| `spotify_discord_status.py` | Main script (source only) |
-| `%APPDATA%\SpotifyDiscordStatus\config.json` | Saved tokens (auto-created on first run) |
-| `%APPDATA%\SpotifyDiscordStatus\spotify_discord.log` | Debug log — check this if something isn't working |
-| `%APPDATA%\SpotifyDiscordStatus\.cache` | Spotify OAuth token cache (auto-created by spotipy) |
+## Quality checks
 
----
+Install the pinned development tools and run:
 
-## How lyrics are fetched
+```powershell
+python -m pip install -r requirements-dev.lock
+python -m pip install -e . --no-deps
+python -m pytest
+python -m ruff check .
+python -m bandit -c pyproject.toml -r spotify_lyrics_status spotify_discord_status.py
+python -m pip_audit
+```
 
-Priority order:
+All automated tests mock Spotify, Discord, LrcLib, artwork, and other network access. CI runs the checks on Windows and Ubuntu with Python 3.11 and 3.13.
 
-1. **syncedlyrics library** — tries multiple providers internally (LrcLib, NetEase, Megalobiz, Genius). Returns synced LRC timestamps when available, plain text otherwise.
-2. **Direct LrcLib API** — fallback if syncedlyrics finds nothing. Tries with and without duration, with and without title cleaning, and also searches the LrcLib index.
-3. **Track name only** — if both fail, sets Discord to `🎵 Song — Artist` with a progress timestamp.
+## Build the Windows executable
 
-Failed fetches are automatically retried once after a short delay before falling back to track name only.
+```powershell
+python -m pip install -r requirements-dev.lock
+python -m pip install -e . --no-deps
+pyinstaller SpotifyDiscordStatus.spec --clean --noconfirm
+```
 
-Lyrics for the next queued track are prefetched in the background 10 seconds into the current song, so there's no delay on track change.
-
----
-
-## Terminal UI
-
-The terminal display shows:
-
-- Song title, artist, and a progress bar
-- The current lyric line being shown on Discord
-- The lyrics source (syncedlyrics synced/plain, LrcLib, etc.)
-- Discord update status (Updated / Failed / Paused)
-- **Album art** rendered as ANSI pixel art using Unicode half-block characters (`▄`) with true 24-bit colour — requires Pillow
-- An emoji in a speech bubble displaying the current lyric, chosen based on the current song.
-
----
-
-## Settings reference
-
-| Field | Where to get it |
-|-------|----------------|
-| Spotify Client ID | Spotify Developer Dashboard → your app |
-| Spotify Client Secret | Spotify Developer Dashboard → your app |
-| Spotify Redirect URI | Must match what you added in the dashboard (`http://127.0.0.1:23435/callback`) |
-| Discord User Token | Browser DevTools → any Discord API request header |
-
----
+The console executable is created at `dist\SpotifyDiscordStatus.exe`. The CI workflow also builds and uploads this artifact on Windows.
 
 ## Troubleshooting
 
-**Lyrics not showing / "None (track name only)"**
-Check `spotify_discord.log`. Look for syncedlyrics or LrcLib errors. If you see timeouts, the lyrics provider may be temporarily down. Try opening `https://lrclib.net` in a browser to check.
+- **Start says a setting is required:** open Settings and fill all four values. The app rejects invalid JSON types and malformed redirect URIs.
+- **Spotify authorization fails:** confirm the client ID/secret and ensure the redirect URI matches the Spotify developer dashboard exactly. Remove the app-data `.cache` to repeat OAuth authorization.
+- **Discord shows failed (401):** the token is invalid or expired. Replace it; never paste it into an issue or log.
+- **Discord shows failed (403):** Discord refused the operation for this account. Stop using the tool rather than attempting to bypass the restriction.
+- **Discord shows rate-limited:** the worker waits for a valid server delay or bounded backoff. Pending lyric updates coalesce while it waits.
+- **Status says offline:** Spotify polling failed. The app keeps locally timing already-loaded lyrics and retries the next scheduled poll.
+- **No lyrics:** provider misses retry once after 2 seconds, then remain negatively cached for 5 minutes. Episodes/local tracks may have no supported lyrics lookup.
+- **Cleanup warning in the log:** Discord did not acknowledge the final clear before the deadline. Manually clear the custom status and verify connectivity/token validity.
 
-**Discord status not updating**
-Check the log for Discord errors. A `401` means your token is wrong or expired — grab a fresh one from browser DevTools. A `403` means the endpoint rejected the request.
+## Remaining risks
 
-**Spotify keeps asking me to re-authenticate**
-Delete `%APPDATA%\SpotifyDiscordStatus\.cache` and restart. This forces a fresh OAuth flow.
-
-**Song takes a while to appear after skipping**
-Expected if the song wasn't prefetched (e.g. you picked it directly from your library rather than the queue). The script sets `Song — Artist` on Discord immediately and loads lyrics in the background — typically 2–5 seconds depending on your connection.
-
-**Album art not showing**
-Make sure Pillow is installed: `pip install Pillow`. The exe includes Pillow already — if art isn't showing on the exe, check `spotify_discord.log` for errors.
-
----
+- The Discord workflow can still put the account at risk even when every request succeeds.
+- Plaintext credentials remain readable to same-user processes despite restrictive file permissions.
+- Local lyric timing can drift after a long Spotify outage, seek, device switch, or unavailable progress update; the next successful poll resynchronizes it.
+- Provider catalog/metadata differences mean some songs will have missing or imperfect timing.
 
 ## License
 
-**MIT License**
-
-Copyright (c) 2026 fkelav
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-
----
-
-If you need help @fkelav on Discord.
+See [LICENSE](LICENSE).

@@ -1,0 +1,39 @@
+# Runtime secrets and OAuth state
+config.json
+config.json.*
+.cache
+.cache-*
+
+# Logs
+*.log
+*.log.*
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Packaging and executable output
+build/
+dist/
+*.egg-info/
+*.spec.tmp
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+.coverage.*
+.pytype/
+.tox/
+.nox/

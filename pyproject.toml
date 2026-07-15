@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools==83.0.0", "wheel==0.46.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotify-discord-status"
+version = "2.0.0"
+description = "Show locally timed Spotify lyrics in a Discord custom status"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = [
+  "Pillow==12.3.0",
+  "regex==2026.7.10",
+  "requests==2.33.0",
+  "spotipy==2.25.1",
+  "syncedlyrics==1.0.1",
+  "wcwidth==0.2.13",
+]
+
+[project.optional-dependencies]
+dev = [
+  "bandit==1.9.2",
+  "pip-audit==2.10.0",
+  "pyinstaller==6.21.0",
+  "mypy==1.18.2",
+  "pytest==9.0.3",
+  "pytest-cov==7.0.0",
+  "ruff==0.15.6",
+]
+
+[project.scripts]
+spotify-discord-status = "spotify_lyrics_status.app:main"
+
+[tool.setuptools.packages.find]
+include = ["spotify_lyrics_status*"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers --cov=spotify_lyrics_status --cov-report=term-missing --cov-fail-under=67"
+testpaths = ["tests"]
+
+[tool.coverage.run]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+ignore_missing_imports = true
+no_implicit_optional = true
+warn_unused_ignores = true
+disable_error_code = ["import-untyped"]
+follow_imports = "skip"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.bandit]
+exclude_dirs = ["tests", "build", "dist"]
+skips = ["B101"]
