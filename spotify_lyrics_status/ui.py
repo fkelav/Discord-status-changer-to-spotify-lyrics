@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import re
 import shutil
 import sys
@@ -75,7 +74,7 @@ def masked_input(prompt: str) -> str:
     sys.stdout.flush()
     characters: list[str] = []
 
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         while True:
@@ -102,9 +101,9 @@ def masked_input(prompt: str) -> str:
         import tty
 
         descriptor = sys.stdin.fileno()
-        previous = termios.tcgetattr(descriptor)  # type: ignore[attr-defined]
+        previous = termios.tcgetattr(descriptor)
         try:
-            tty.setraw(descriptor)  # type: ignore[attr-defined]
+            tty.setraw(descriptor)
             while True:
                 character = sys.stdin.read(1)
                 if character in {"\r", "\n"}:
@@ -122,9 +121,7 @@ def masked_input(prompt: str) -> str:
                     sys.stdout.write("*")
                     sys.stdout.flush()
         finally:
-            termios.tcsetattr(  # type: ignore[attr-defined]
-                descriptor, termios.TCSADRAIN, previous  # type: ignore[attr-defined]
-            )
+            termios.tcsetattr(descriptor, termios.TCSADRAIN, previous)
 
     sys.stdout.write("\n")
     sys.stdout.flush()

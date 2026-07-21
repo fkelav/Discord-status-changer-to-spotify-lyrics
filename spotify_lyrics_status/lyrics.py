@@ -212,6 +212,14 @@ class LyricsProvider:
                 seen_candidates.add(signature)
                 if candidate.get("syncedLyrics") or candidate.get("plainLyrics"):
                     candidates.append(candidate)
+            if any(
+                candidate.get("syncedLyrics") and is_lrclib_candidate_match(item, candidate)
+                for candidate in candidates
+            ):
+                # The exact lookup is first, so a verified synchronized match is
+                # already sufficient. Avoid delaying uncached songs behind two
+                # broader network searches that cannot improve startup timing.
+                return candidates, False
         return candidates, transient_failure and not definitive_response
 
     def _syncedlyrics_search(self, item: PlaybackItem) -> str | None:

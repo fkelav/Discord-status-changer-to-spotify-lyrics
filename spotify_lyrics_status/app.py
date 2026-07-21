@@ -39,7 +39,9 @@ from .playback import (
 from .ui import main_menu, render_status, settings_menu, truncate_display
 
 log = logging.getLogger(__name__)
-POLL_INTERVAL = 5.0
+# A successful poll re-anchors the local lyric clock, so this is also the
+# maximum normal interval between playback-position synchronization checks.
+SYNC_CHECK_INTERVAL = 5.0
 PREFETCH_AFTER_SECONDS = 10.0
 STATUS_RETRY_LIMIT = 3
 STATUS_RETRY_DELAY = 1.0
@@ -194,7 +196,7 @@ class MonitorRuntime:
                 if now >= next_poll_at:
                     polled = poll_playback(self.spotify, clock=self.clock)
                     transition = self.state_machine.advance(polled)
-                    next_poll_at = advance_deadline(next_poll_at, POLL_INTERVAL, now)
+                    next_poll_at = advance_deadline(next_poll_at, SYNC_CHECK_INTERVAL, now)
                     if polled.state is PlaybackState.ERROR:
                         if self._current and self._current.item:
                             last_polled = PlaybackSnapshot(
@@ -249,6 +251,11 @@ class MonitorRuntime:
                         # force an immediate identity/position refresh from Spotify.
                         next_poll_at = min(next_poll_at, now)
                         self._lyrics_verification_requested_identity = active.item.identity
+                        # Do not pass through next_loop_delay here: its no-lyrics
+                        # throttle intentionally waits one second. This is a single
+                        # verification poll, not an idle loop, and must happen before
+                        # the first fetched lyric is displayed.
+                        continue
                     display_snapshot = PlaybackSnapshot(
                         last_polled.state,
                         item=active.item,

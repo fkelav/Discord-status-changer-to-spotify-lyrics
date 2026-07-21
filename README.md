@@ -43,6 +43,7 @@ Secret fields use hidden terminal input and are always displayed as `********`. 
 - Tracks, podcast episodes, and local items are identified where Spotify supplies enough metadata. Lyrics lookup is limited to suitable non-local tracks; other items receive a title/artist fallback.
 - A paused item change is recognized immediately. Paused status text uses the new item.
 - A valid Spotify “nothing playing” response becomes `IDLE` and clears Discord. A polling/network failure becomes `ERROR`; it does not pretend playback ended, and already-loaded lyrics continue using the local monotonic clock.
+- Newly fetched lyrics are withheld until a fresh Spotify position check succeeds. While playing, the position is then rechecked every 5 seconds to correct seeks, device switches, and clock drift.
 - Discord updates go through one managed worker. Pending status changes coalesce so the latest update wins. Clear operations stay serialized behind any in-flight request and must be acknowledged before cleanup is reported.
 - Any HTTP 2xx response counts as success. Authentication/permission failures, rate limits, malformed rate-limit data, timeouts, connection errors, and unexpected worker errors are handled without logging tokens, headers, response bodies, or status text.
 - Retry uses bounded exponential backoff. A valid Discord `retry_after` (maximum 60 seconds) takes precedence. The worker is monitored and restarted if it exits unexpectedly.

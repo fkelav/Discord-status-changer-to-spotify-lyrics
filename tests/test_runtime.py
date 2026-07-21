@@ -2,6 +2,7 @@ import time
 
 from spotify_lyrics_status.app import MonitorRuntime
 from spotify_lyrics_status.discord import Acknowledgement, AckState
+from spotify_lyrics_status.jobs import CacheEntry, CacheState
 from spotify_lyrics_status.lyrics import LyricsProvider, LyricsResult
 
 
@@ -93,6 +94,47 @@ class FakeStop:
         return self.is_set()
 
 
+class ReadyBetweenPollsCache:
+    """Expose fetched lyrics only after the first poll's cache check."""
+
+    def __init__(self):
+        self.peeks = 0
+        self.fetching = CacheEntry(CacheState.FETCHING)
+        self.ready = CacheEntry(
+            CacheState.READY,
+            LyricsResult(synced=((0.0, "opening"), (10.0, "current")), source="fake"),
+        )
+
+    def get_or_submit(self, _key, _fetch):
+        return self.fetching
+
+    def peek(self, _key):
+        self.peeks += 1
+        return self.fetching if self.peeks == 1 else self.ready
+
+    def clear(self):
+        pass
+
+
+class PositionSpotify(FakeSpotify):
+    def current_playback(self, **_kwargs):
+        self.polls += 1
+        progress_ms = 0 if self.polls == 1 else 10_000
+        return {"is_playing": True, "progress_ms": progress_ms, "item": track()}
+
+
+class StopAfterFreshPosition:
+    def __init__(self, spotify, discord):
+        self.spotify = spotify
+        self.discord = discord
+
+    def is_set(self):
+        return self.spotify.polls >= 2 and bool(self.discord.submissions)
+
+    def wait(self, _delay):
+        return self.is_set()
+
+
 def test_runtime_clears_on_idle_and_again_in_final_cleanup(monkeypatch):
     now = [0.0]
     spotify = FakeSpotify()
@@ -109,6 +151,31 @@ def test_runtime_clears_on_idle_and_again_in_final_cleanup(monkeypatch):
     assert spotify.polls == 2
     assert discord.clears >= 2
     assert discord.shutdown_called
+
+
+def test_fetched_lyrics_get_fresh_position_before_first_display(monkeypatch):
+    now = [0.0]
+    spotify = PositionSpotify()
+    discord = RetryDiscord()
+    rendered = []
+    monkeypatch.setattr(
+        "spotify_lyrics_status.app.render_status",
+        lambda *_args, **kwargs: rendered.append(kwargs.get("lyric")),
+    )
+    runtime = MonitorRuntime(
+        spotify,
+        "token",
+        clock=lambda: now[0],
+        discord=discord,
+        lyrics_provider=FakeProvider(),
+    )
+    runtime.cache = ReadyBetweenPollsCache()
+
+    runtime.run(stop_event=StopAfterFreshPosition(spotify, discord))
+
+    assert spotify.polls == 2
+    assert rendered == ["current"]
+    assert discord.submissions[0][0] == "current"
 
 
 def test_queue_prefetch_is_async_and_once_per_track():
@@ -180,7 +247,7 @@ def test_lrclib_attempts_and_candidates_are_deduplicated():
         "trackName": "Song one",
         "artistName": "Artist",
         "duration": 60,
-        "syncedLyrics": "[00:00]line",
+        "plainLyrics": "line",
     }
     session = ProviderSession([duplicate, [duplicate], [duplicate]])
     provider = LyricsProvider(session)
@@ -190,5 +257,27 @@ def test_lrclib_attempts_and_candidates_are_deduplicated():
         {"title": "Song one", "artist": "Artist", "duration_s": 60, "kind": "track", "is_local": False},
     )()
     result = provider.fetch(item)
-    assert result and result.synced == ((0.0, "line"),)
+    assert result and result.plain_text == "line"
     assert len(session.calls) == len(set(session.calls)) == 3
+
+
+def test_exact_synced_lrclib_match_skips_slower_broad_searches():
+    exact = {
+        "id": 8,
+        "trackName": "Song one",
+        "artistName": "Artist",
+        "duration": 60,
+        "syncedLyrics": "[00:00]line",
+    }
+    session = ProviderSession([exact])
+    provider = LyricsProvider(session)
+    item = type(
+        "Item",
+        (),
+        {"title": "Song one", "artist": "Artist", "duration_s": 60, "kind": "track", "is_local": False},
+    )()
+
+    result = provider.fetch(item)
+
+    assert result and result.synced == ((0.0, "line"),)
+    assert len(session.calls) == 1
