@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import itertools
 import logging
 import math
@@ -57,6 +58,7 @@ class _Request:
     text: str | None = field(repr=False)
     emoji: str = "🎵"
     clear: bool = False
+    conditional_clear: bool = False
     ack: Acknowledgement = field(default=None)  # type: ignore[assignment]
     deadline: float = 0.0
 
@@ -79,7 +81,7 @@ class DiscordDelivery:
         self.session = session or requests.Session()
         self.clock = clock
         self.sleeper = sleeper
-        self.max_attempts = max_attempts
+        self.max_attempts = max(1, max_attempts)
         self.max_backoff = max_backoff
         self.request_timeout = request_timeout
         self.status_deadline = status_deadline
@@ -89,6 +91,9 @@ class DiscordDelivery:
         self._stop = False
         self._wake = threading.Event()
         self._session_closed = False
+        self._cooldown_until = 0.0
+        self._owned_status_tokens: set[str] = set()
+        self._terminal_tokens: set[str] = set()
         self._worker: threading.Thread | None = None
         self._monitor: threading.Thread | None = None
         self._start_threads()
@@ -124,14 +129,23 @@ class DiscordDelivery:
 
     def clear(self, token: str, *, timeout: float = 15.0) -> Acknowledgement:
         deadline = self.clock() + timeout
-        ack = self._enqueue(token=token, text=None, emoji="", clear=True, deadline=deadline)
+        ack = self.submit_clear(token)
         ack.wait(max(0.0, deadline - self.clock()))
         if not ack.done:
             ack._finish(AckState.FAILED, reason="clear acknowledgement timed out")
         return ack
 
+    def submit_clear(self, token: str) -> Acknowledgement:
+        return self._enqueue(token=token, text=None, emoji="", clear=True,
+                             deadline=self.clock() + self.status_deadline)
+
+    def submit_owned_clear(self, token: str) -> Acknowledgement:
+        return self._enqueue(token=token, text=None, emoji="", clear=True, conditional_clear=True,
+                             deadline=self.clock() + self.status_deadline)
+
     def _enqueue(
-        self, *, token: str, text: str | None, emoji: str, clear: bool, deadline: float
+        self, *, token: str, text: str | None, emoji: str, clear: bool,
+        conditional_clear: bool = False, deadline: float
     ) -> Acknowledgement:
         with self._condition:
             if self._stop:
@@ -139,7 +153,7 @@ class DiscordDelivery:
             self._ensure_worker_locked()
             request_id = next(self._ids)
             ack = Acknowledgement(request_id)
-            request = _Request(request_id, token, text, emoji, clear, ack, deadline)
+            request = _Request(request_id, token, text, emoji, clear, conditional_clear, ack, deadline)
             retained: deque[_Request] = deque()
             while self._pending:
                 pending = self._pending.popleft()
@@ -173,10 +187,33 @@ class DiscordDelivery:
         return parsed if math.isfinite(parsed) and 0 <= parsed <= 60 else None
 
     def _send(self, request: _Request) -> None:
+        token_key = hashlib.sha256(request.token.encode("utf-8")).hexdigest()
+        if token_key in self._terminal_tokens:
+            request.ack._finish(AckState.FAILED, status_code=401, reason="automatic updates suppressed after HTTP 401/403")
+            return
+        if request.clear and request.conditional_clear and token_key not in self._owned_status_tokens:
+            request.ack._finish(AckState.SENT, reason="no app-managed status to clear")
+            return
         payload: dict[str, object] = {"custom_status": None} if request.clear else {
             "custom_status": {"text": (request.text or "")[:128], "emoji_name": request.emoji}
         }
         headers = {"Authorization": request.token, "Content-Type": "application/json"}
+        while self.clock() < self._cooldown_until:
+            wait = self._cooldown_until - self.clock()
+            wait = min(wait, max(0.0, request.deadline - self.clock()))
+            if wait <= 0:
+                request.ack._finish(AckState.FAILED, reason="request deadline exceeded")
+                return
+            if self.sleeper is time.sleep:
+                self._wake.wait(wait)
+            else:
+                self.sleeper(wait)
+            if self._stop:
+                request.ack._finish(AckState.FAILED, reason="delivery shutting down")
+                return
+            if self.clock() >= request.deadline:
+                request.ack._finish(AckState.FAILED, reason="request deadline exceeded")
+                return
         for attempt in range(self.max_attempts):
             remaining = request.deadline - self.clock()
             if remaining <= 0:
@@ -202,9 +239,14 @@ class DiscordDelivery:
                 return
             status = response.status_code
             if 200 <= status < 300:
+                if request.clear:
+                    self._owned_status_tokens.discard(token_key)
+                else:
+                    self._owned_status_tokens.add(token_key)
                 request.ack._finish(AckState.SENT, status_code=status)
                 return
             if status in {401, 403}:
+                self._terminal_tokens.add(token_key)
                 log.warning("Discord request %s rejected with HTTP %s", request.request_id, status)
                 request.ack._finish(AckState.FAILED, status_code=status, reason=f"HTTP {status}")
                 return
@@ -213,6 +255,7 @@ class DiscordDelivery:
                 delay = self._retry_after(response)
                 if delay is None:
                     delay = min(self.max_backoff, 0.5 * (2**attempt))
+                self._cooldown_until = max(self._cooldown_until, self.clock() + delay)
                 if attempt + 1 >= self.max_attempts:
                     request.ack._finish(AckState.FAILED, status_code=status, reason="rate limit retry exhausted")
                     return
@@ -231,6 +274,8 @@ class DiscordDelivery:
         request.ack._finish(AckState.FAILED, reason="retry exhausted")
 
     def _wait_before_retry(self, delay: float, deadline: float) -> bool:
+        if delay <= 0:
+            return not self._stop and self.clock() < deadline
         remaining = max(0.0, min(delay, deadline - self.clock()))
         if remaining <= 0:
             return False

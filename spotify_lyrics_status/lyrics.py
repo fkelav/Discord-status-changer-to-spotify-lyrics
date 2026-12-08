@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import queue
 import re
 import threading
 import time
 import unicodedata
+from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from typing import Any
 
@@ -149,6 +150,7 @@ class LyricsProvider:
         self.timeout = timeout
         self.fallback_timeout = fallback_timeout
         self._cancel = threading.Event()
+        self._fallback_slot = threading.BoundedSemaphore(1)
         self.session.headers.setdefault("User-Agent", "SpotifyDiscordStatus/2.0")
 
     def _lrclib_candidates(self, item: PlaybackItem) -> tuple[list[dict[str, Any]], bool]:
@@ -223,36 +225,36 @@ class LyricsProvider:
         return candidates, transient_failure and not definitive_response
 
     def _syncedlyrics_search(self, item: PlaybackItem) -> str | None:
-        results: queue.Queue[tuple[str | None, BaseException | None]] = queue.Queue(maxsize=1)
-
-        def search() -> None:
+        if self._cancel.is_set() or not self._fallback_slot.acquire(blocking=False):
+            raise TransientLyricsProviderError("syncedlyrics fallback unavailable")
+        def search() -> str | None:
+            import syncedlyrics
+            raw = syncedlyrics.search(f"{item.title} {item.artist}")
+            return raw if isinstance(raw, str) else None
+        future: Future[str | None] = Future()
+        def run_fallback() -> None:
             try:
-                import syncedlyrics
-
-                raw = syncedlyrics.search(f"{item.title} {item.artist}")
-                results.put_nowait((raw if isinstance(raw, str) else None, None))
+                future.set_result(search())
             except BaseException as exc:
-                results.put_nowait((None, exc))
-
-        worker = threading.Thread(target=search, name="syncedlyrics-fallback", daemon=True)
-        worker.start()
-        deadline = time.monotonic() + self.fallback_timeout
-        while True:
-            if self._cancel.is_set():
-                raise TransientLyricsProviderError("lyrics provider is closing")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                log.warning("syncedlyrics fallback exceeded its deadline")
-                raise TransientLyricsProviderError("syncedlyrics deadline exceeded")
-            try:
-                raw, error = results.get(timeout=min(0.1, remaining))
-                break
-            except queue.Empty:
-                continue
-        if isinstance(error, ImportError):
+                future.set_exception(exc)
+            finally:
+                self._fallback_slot.release()
+        threading.Thread(target=run_fallback, name="syncedlyrics-fallback", daemon=True).start()
+        try:
+            deadline = time.monotonic() + self.fallback_timeout
+            while not future.done():
+                if self._cancel.wait(min(0.1, max(0.0, deadline - time.monotonic()))):
+                    raise TransientLyricsProviderError("lyrics provider is closing")
+                if time.monotonic() >= deadline:
+                    raise FutureTimeout
+            raw = future.result()
+        except FutureTimeout:
+            log.warning("syncedlyrics fallback exceeded its deadline")
+            raise TransientLyricsProviderError("syncedlyrics deadline exceeded") from None
+        except ImportError:
             log.info("syncedlyrics fallback is unavailable")
             return None
-        if error is not None:
+        except Exception as error:
             log.warning("syncedlyrics fallback failed transiently: %s", type(error).__name__)
             raise TransientLyricsProviderError(type(error).__name__) from None
         return raw
@@ -262,15 +264,23 @@ class LyricsProvider:
             return None
         candidates, lrclib_transient = self._lrclib_candidates(item)
         matches = [candidate for candidate in candidates if is_lrclib_candidate_match(item, candidate)]
-        if matches:
-            best = max(matches, key=lambda candidate: score_lrclib_candidate(item, candidate))
-            if is_lrclib_candidate_match(item, best):
-                synced_text = best.get("syncedLyrics")
-                plain_text = best.get("plainLyrics")
-                synced = tuple(parse_lrc(synced_text)) if isinstance(synced_text, str) else ()
-                plain = plain_text.strip() if isinstance(plain_text, str) and plain_text.strip() else None
-                if synced or plain:
-                    return LyricsResult(synced=synced, plain_text=plain, source="LrcLib")
+        synced_matches = [
+            (candidate, tuple(parse_lrc(candidate["syncedLyrics"])))
+            for candidate in matches
+            if isinstance(candidate.get("syncedLyrics"), str)
+            and parse_lrc(candidate["syncedLyrics"])
+        ]
+        if synced_matches:
+            best, synced = max(
+                synced_matches,
+                key=lambda pair: score_lrclib_candidate(item, pair[0]),
+            )
+            return LyricsResult(synced=synced, source="LrcLib")
+        plain_matches = [candidate for candidate in matches if isinstance(candidate.get("plainLyrics"), str)
+                         and candidate["plainLyrics"].strip()]
+        if plain_matches:
+            best = max(plain_matches, key=lambda candidate: score_lrclib_candidate(item, candidate))
+            return LyricsResult(plain_text=best["plainLyrics"].strip(), source="LrcLib")
         raw = self._syncedlyrics_search(item)
         if isinstance(raw, str) and raw.strip():
             synced = tuple(parse_lrc(raw))

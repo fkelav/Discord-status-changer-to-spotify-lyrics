@@ -70,6 +70,8 @@ def clear_terminal() -> None:
 
 def masked_input(prompt: str) -> str:
     """Read a secret while showing one asterisk for every entered character."""
+    if not sys.stdin.isatty():
+        raise RuntimeError("secret entry requires a TTY so the value cannot be echoed")
     sys.stdout.write(prompt)
     sys.stdout.flush()
     characters: list[str] = []
@@ -106,6 +108,8 @@ def masked_input(prompt: str) -> str:
             tty.setraw(descriptor)
             while True:
                 character = sys.stdin.read(1)
+                if character == "":
+                    raise EOFError
                 if character in {"\r", "\n"}:
                     break
                 if character == "\x03":
@@ -286,6 +290,8 @@ def delivery_label(ack: Acknowledgement | None) -> str:
         return "Rate-limited" if ack.rate_limited else "Queued"
     if ack.state is AckState.SENT:
         return "Updated"
+    if ack.status_code in {401, 403}:
+        return f"HTTP {ack.status_code}"
     return "Failed"
 
 

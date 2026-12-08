@@ -65,9 +65,15 @@ def snapshot_from_payload(payload: Any, *, observed_at: float) -> PlaybackSnapsh
     if item is None:
         return PlaybackSnapshot(PlaybackState.IDLE, observed_at=observed_at)
     progress_ms = payload.get("progress_ms")
-    progress_s = max(0.0, float(progress_ms) / 1000.0) if isinstance(progress_ms, (int, float)) else 0.0
+    if isinstance(progress_ms, (int, float)):
+        progress_valid = True
+        progress_s = max(0.0, float(progress_ms) / 1000.0)
+    else:
+        progress_valid = False
+        progress_s = 0.0
     state = PlaybackState.ACTIVE if payload.get("is_playing") is True else PlaybackState.PAUSED
-    return PlaybackSnapshot(state, item=item, progress_s=progress_s, observed_at=observed_at)
+    return PlaybackSnapshot(state, item=item, progress_s=progress_s, observed_at=observed_at,
+                            progress_valid=progress_valid, position_usable=progress_valid)
 
 
 def poll_playback(client: SpotifyClient, *, clock: Callable[[], float] = time.monotonic) -> PlaybackSnapshot:

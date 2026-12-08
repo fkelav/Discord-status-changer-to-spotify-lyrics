@@ -88,6 +88,20 @@ def test_matching_metadata_with_wildly_wrong_duration_is_rejected():
     assert not is_lrclib_candidate_match(item, candidate)
 
 
+def test_valid_synced_candidate_wins_over_higher_scoring_plain_candidate(monkeypatch):
+    item = PlaybackItem("id", "Dreams", "Fleetwood Mac", 257)
+    plain = {"trackName": "Dreams", "artistName": "Fleetwood Mac", "duration": 257,
+             "plainLyrics": "plain result"}
+    synced = {"trackName": "Dreams", "artistName": "Fleetwood Mac", "duration": 260,
+              "syncedLyrics": "[00:01.00]timed result"}
+    provider = LyricsProvider(session=types.SimpleNamespace(headers={}))
+    monkeypatch.setattr(provider, "_lrclib_candidates", lambda _item: ([plain, synced], False))
+    monkeypatch.setattr(provider, "_syncedlyrics_search", lambda _item: pytest.fail("fallback not needed"))
+    result = provider.fetch(item)
+    assert result and result.synced == ((1.0, "timed result"),)
+    assert result.plain_text is None
+
+
 def test_syncedlyrics_fallback_has_an_application_deadline(monkeypatch):
     gate = threading.Event()
     monkeypatch.setitem(sys.modules, "syncedlyrics", types.SimpleNamespace(search=lambda _query: gate.wait(1)))

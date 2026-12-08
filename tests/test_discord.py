@@ -68,6 +68,15 @@ def test_rate_limit_uses_valid_retry_after():
     assert sleeps == [1.25]
 
 
+def test_zero_retry_after_retries_immediately():
+    session = SequenceSession(Response(429, {"retry_after": 0}), Response(204))
+    delivery = DiscordDelivery(session=session, sleeper=lambda delay: pytest.fail(f"unexpected sleep {delay}"))
+    ack = delivery.submit("token", "line")
+    finish(delivery, ack)
+    assert ack.state is AckState.SENT
+    assert len(session.calls) == 2
+
+
 @pytest.mark.parametrize("value", ["oops", None, -1, float("inf")])
 def test_malformed_rate_limit_falls_back_to_bounded_backoff(value):
     sleeps = []
@@ -150,6 +159,57 @@ def test_clear_is_serialized_and_acknowledged_after_inflight_update():
     assert update.state is AckState.SENT
     assert result[0].state is AckState.SENT
     assert session.payloads[-1] == {"custom_status": None}
+    delivery.shutdown()
+
+
+def test_conditional_clear_skips_status_not_managed_by_this_session():
+    session = SequenceSession()
+    delivery = DiscordDelivery(session=session)
+    ack = delivery.submit_owned_clear("token")
+    assert ack.wait(1) is AckState.SENT
+    assert session.calls == []
+    delivery.shutdown()
+
+
+def test_conditional_clear_follows_successful_inflight_write():
+    session = BlockingSession()
+    delivery = DiscordDelivery(session=session)
+    update = delivery.submit("token", "owned")
+    assert session.started.wait(1)
+    clear = delivery.submit_owned_clear("token")
+    session.release.set()
+    assert update.wait(2) is AckState.SENT
+    assert clear.wait(2) is AckState.SENT
+    assert session.payloads == [
+        {"custom_status": {"text": "owned", "emoji_name": "🎵"}},
+        {"custom_status": None},
+    ]
+    delivery.shutdown()
+
+
+def test_conditional_clear_skips_failed_write():
+    session = SequenceSession(Response(400))
+    delivery = DiscordDelivery(session=session)
+    update = delivery.submit("token", "not-owned")
+    assert update.wait(1) is AckState.FAILED
+    clear = delivery.submit_owned_clear("token")
+    assert clear.wait(1) is AckState.SENT
+    assert len(session.calls) == 1
+    delivery.shutdown()
+
+
+def test_terminal_auth_failure_suppresses_already_pending_request():
+    session = BlockingSession()
+    def reject(_url, **kwargs):
+        session.payloads.append(kwargs["json"])
+        return Response(401 if len(session.payloads) == 1 else 204)
+    session.patch = reject
+    delivery = DiscordDelivery(session=session)
+    first = delivery.submit("token", "one")
+    second = delivery.submit("token", "two")
+    assert first.wait(1) is AckState.FAILED
+    assert second.wait(1) is AckState.FAILED
+    assert len(session.payloads) <= 1
     delivery.shutdown()
 
 

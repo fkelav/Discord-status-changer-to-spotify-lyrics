@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import getpass
+import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -14,7 +16,7 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlsplit
 
 APP_NAME = "SpotifyDiscordStatus"
 SCHEMA_VERSION = 1
@@ -48,8 +50,13 @@ def config_path(**kwargs: Any) -> Path:
     return app_data_dir(**kwargs) / "config.json"
 
 
-def oauth_cache_path(**kwargs: Any) -> Path:
-    return app_data_dir(**kwargs) / ".cache"
+def oauth_cache_path(config: dict[str, Any] | None = None, **kwargs: Any) -> Path:
+    base = app_data_dir(**kwargs)
+    if not config:
+        return base / ".cache"
+    material = "\0".join(str(config.get(key, "")) for key in REQUIRED_KEYS[:3])
+    suffix = hashlib.sha256(material.encode("utf-8")).hexdigest()[:20]
+    return base / f".cache-{suffix}"
 
 
 def default_config() -> dict[str, Any]:
@@ -67,11 +74,23 @@ def mask_secret(value: str) -> str:
 
 
 def _validate_redirect_uri(value: str) -> None:
-    parsed = urlparse(value)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        _port = parsed.port
+    except ValueError as exc:
+        raise ConfigError("SPOTIPY_REDIRECT_URI must be a valid http(s) URI") from exc
+    if parsed.scheme not in {"http", "https"} or not hostname or any(c.isspace() for c in value):
         raise ConfigError("SPOTIPY_REDIRECT_URI must be a valid http(s) URI")
     if parsed.username or parsed.password or parsed.fragment:
         raise ConfigError("SPOTIPY_REDIRECT_URI must not contain credentials or a fragment")
+    if parsed.scheme == "http":
+        try:
+            loopback = ipaddress.ip_address(hostname).is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            raise ConfigError("HTTP Spotify redirect URIs require an IPv4 or IPv6 loopback address")
 
 
 def validate_config(data: Any, *, require_credentials: bool = True) -> dict[str, Any]:
@@ -136,12 +155,12 @@ def atomic_write_config(
     temp = Path(temp_name)
     backup: Path | None = None
     try:
+        permission_setter(temp)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(validated, handle, indent=2, ensure_ascii=False)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        permission_setter(temp)
         if path.exists():
             backup_fd, backup_name = tempfile.mkstemp(
                 prefix=f".{path.name}.", suffix=".bak", dir=path.parent
@@ -213,6 +232,7 @@ def load_config(path: Path) -> dict[str, Any]:
         return default_config()
     if path.stat().st_size == 0:
         return default_config()
+    restrict_file_permissions(path)
     return migrate_config(path)
 
 
@@ -234,7 +254,7 @@ def migrate_legacy_location(legacy_path: Path, destination: Path) -> dict[str, A
 def redact_mapping(value: Any) -> Any:
     if isinstance(value, dict):
         return {
-            key: ("********" if key in SECRET_KEYS and item else redact_mapping(item))
+            key: ("********" if str(key).upper() in SECRET_KEYS and item else redact_mapping(item))
             for key, item in value.items()
         }
     if isinstance(value, list):

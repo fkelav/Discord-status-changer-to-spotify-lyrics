@@ -70,6 +70,13 @@ def test_local_timing_continues_without_error_updates():
     assert clock.progress() == pytest.approx(23.5)
 
 
+def test_missing_progress_is_not_mislabeled_as_a_spotify_position():
+    snapshot = snapshot_from_payload({"is_playing": True, "item": item("one")}, observed_at=4)
+    assert snapshot.progress_s == 0
+    assert not snapshot.progress_valid
+    assert not snapshot.position_usable
+
+
 def test_episode_and_local_identity_fallback():
     episode = parse_item({"type": "episode", "name": "Ep", "duration_ms": 1000, "show": {"name": "Show"}})
     local = parse_item({"type": "track", "name": "Local", "is_local": True, "duration_ms": 1000})

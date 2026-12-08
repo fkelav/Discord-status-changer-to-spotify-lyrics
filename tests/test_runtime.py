@@ -52,6 +52,7 @@ class FakeDiscord:
     def __init__(self):
         self.clears = 0
         self.shutdown_called = False
+        self.updates = []
 
     @staticmethod
     def _sent(request_id):
@@ -59,7 +60,8 @@ class FakeDiscord:
         ack._finish(AckState.SENT, status_code=200)
         return ack
 
-    def submit(self, _token, _text, _emoji):
+    def submit(self, _token, text, _emoji):
+        self.updates.append(text)
         return self._sent(1)
 
     def clear(self, _token, timeout=15):
@@ -135,7 +137,7 @@ class StopAfterFreshPosition:
         return self.is_set()
 
 
-def test_runtime_clears_on_idle_and_again_in_final_cleanup(monkeypatch):
+def test_runtime_clears_owned_status_on_idle_once(monkeypatch):
     now = [0.0]
     spotify = FakeSpotify()
     discord = FakeDiscord()
@@ -147,9 +149,23 @@ def test_runtime_clears_on_idle_and_again_in_final_cleanup(monkeypatch):
         discord=discord,
         lyrics_provider=FakeProvider(),
     )
+    class FetchingCache:
+        entry = CacheEntry(CacheState.FETCHING)
+
+        def get_or_submit(self, _key, _fetch):
+            return self.entry
+
+        def peek(self, _key):
+            return self.entry
+
+        def clear(self):
+            pass
+
+    runtime.cache = FetchingCache()
     runtime.run(stop_event=FakeStop(now))
     assert spotify.polls == 2
-    assert discord.clears >= 2
+    assert discord.updates == ["♪ Song one — Artist"]
+    assert discord.clears == 1
     assert discord.shutdown_called
 
 

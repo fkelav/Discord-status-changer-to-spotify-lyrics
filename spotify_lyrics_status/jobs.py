@@ -47,12 +47,17 @@ class CacheState(StrEnum):
     MISS = "MISS"
 
 
+class TransientJobError(RuntimeError):
+    pass
+
+
 @dataclass(slots=True)
 class CacheEntry(Generic[T]):
     state: CacheState
     value: T | None = None
     expires_at: float | None = None
     future: Future[T | None] | None = None
+    completed_at: float | None = None
 
 
 class LyricsCache(Generic[T]):
@@ -112,15 +117,15 @@ class LyricsCache(Generic[T]):
             def retrieve() -> T | None:
                 try:
                     first = fetch()
+                    if first is not None:
+                        return first
                 except Exception:
                     first = None
-                if first is not None:
-                    return first
                 self.sleeper(self.retry_delay)
                 try:
                     return fetch()
-                except Exception:
-                    return None
+                except Exception as exc:
+                    raise TransientJobError() from exc
 
             future = self.executor.submit(retrieve)
             entry = CacheEntry[T](CacheState.FETCHING, future=future)
@@ -130,18 +135,22 @@ class LyricsCache(Generic[T]):
             def finish(done: Future[T | None]) -> None:
                 try:
                     value = done.result()
-                except BaseException:
+                except BaseException as exc:
                     value = None
+                    transient = isinstance(exc, TransientJobError)
+                else:
+                    transient = False
                 with self._lock:
                     current = self._entries.get(key)
                     if current is not entry:
                         return
                     if value is None:
                         entry.state = CacheState.MISS
-                        entry.expires_at = self.clock() + self.negative_ttl
+                        entry.expires_at = self.clock() + (self.retry_delay if transient else self.negative_ttl)
                     else:
                         entry.state = CacheState.READY
                         entry.value = value
+                    entry.completed_at = self.clock()
                     entry.future = None
                     self._entries.move_to_end(key)
                     self._trim()
@@ -151,20 +160,28 @@ class LyricsCache(Generic[T]):
 
     def clear(self) -> None:
         with self._lock:
-            for entry in self._entries.values():
+            for entry in tuple(self._entries.values()):
                 if entry.future:
                     entry.future.cancel()
             self._entries.clear()
 
 
 class OncePerKey:
-    def __init__(self) -> None:
-        self._keys: set[str] = set()
+    def __init__(self, max_size: int = 256) -> None:
+        self._keys: OrderedDict[str, None] = OrderedDict()
+        self.max_size = max_size
         self._lock = threading.Lock()
 
     def claim(self, key: str) -> bool:
         with self._lock:
             if key in self._keys:
+                self._keys.move_to_end(key)
                 return False
-            self._keys.add(key)
+            self._keys[key] = None
+            while len(self._keys) > self.max_size:
+                self._keys.popitem(last=False)
             return True
+
+    def release(self, key: str) -> None:
+        with self._lock:
+            self._keys.pop(key, None)

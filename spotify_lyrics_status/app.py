@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import atexit
+import json
 import logging
+import os
+import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +22,7 @@ from .config import (
     app_data_dir,
     atomic_write_config,
     config_path,
+    default_config,
     load_config,
     migrate_legacy_location,
     oauth_cache_path,
@@ -82,6 +88,10 @@ class MonitorRuntime:
         self._last_ack: Acknowledgement | None = None
         self._status_attempts = 0
         self._status_retry_at = 0.0
+        self._terminal_discord_failure = False
+        self._managed_status = False
+        self._status_acks: list[tuple[Acknowledgement, bool]] = []
+        self._idle_clear_pending = False
         self._closed = False
         self._close_lock = threading.Lock()
 
@@ -89,18 +99,21 @@ class MonitorRuntime:
         return self.lyrics_provider.fetch(item)
 
     def _ensure_item_jobs(self, item: PlaybackItem) -> None:
-        self.cache.get_or_submit(item.identity, lambda: self._fetch_lyrics(item))
-        if item.album_art_url and self._art_identity != item.identity:
+        if self._closed:
+            return
+        try:
+            self.cache.get_or_submit(item.identity, lambda: self._fetch_lyrics(item))
+        except RuntimeError:
+            log.info("Lyrics fetch skipped because its bounded worker is busy")
+        if self._art_identity != item.identity:
             self._art_identity = item.identity
             self._art_lines = None
-            try:
+            self._art_future = None
+        if item.album_art_url and self._art_future is None and self._art_lines is None:
+            with suppress(RuntimeError):
                 self._art_future = self.art_executor.submit(
-                    fetch_artwork_ascii,
-                    item.album_art_url,
-                    session=self.http,
+                    fetch_artwork_ascii, item.album_art_url, session=self.http
                 )
-            except RuntimeError:
-                self._art_future = None
 
     def _collect_art(self, identity: str) -> None:
         future = self._art_future
@@ -116,22 +129,32 @@ class MonitorRuntime:
             self._art_lines = result
 
     def _prefetch_queue(self, current_identity: str) -> None:
+        if self._closed:
+            self.prefetched.release(current_identity)
+            return
+        claim_key = current_identity
         try:
             payload = self.spotify.queue()
+            if self._closed:
+                self.prefetched.release(claim_key)
+                return
             values = payload.get("queue") if isinstance(payload, dict) else None
             next_item = parse_item(values[0]) if isinstance(values, list) and values else None
-            if next_item and next_item.identity != current_identity:
+            if next_item and next_item.kind == "track" and not next_item.is_local and next_item.identity != current_identity:
                 self.cache.get_or_submit(next_item.identity, lambda: self._fetch_lyrics(next_item))
         except Exception as exc:
             log.info("Spotify queue prefetch unavailable: %s", type(exc).__name__)
+            self.prefetched.release(claim_key)
 
     def _maybe_prefetch(self, item: PlaybackItem, progress_s: float) -> None:
-        if progress_s < PREFETCH_AFTER_SECONDS or not self.prefetched.claim(item.identity):
+        if (getattr(item, "kind", "track") != "track" or getattr(item, "is_local", False)
+                or progress_s < PREFETCH_AFTER_SECONDS or not self.prefetched.claim(item.identity)):
             return
         try:
             self.queue_executor.submit(self._prefetch_queue, item.identity)
         except RuntimeError:
             log.info("Queue prefetch skipped because its bounded worker is busy")
+            self.prefetched.release(item.identity)
 
     @staticmethod
     def _lines(result: LyricsResult | None, item: PlaybackItem) -> tuple[tuple[float, str], ...]:
@@ -169,9 +192,16 @@ class MonitorRuntime:
         return truncate_display(text, 128), lyric, result
 
     def _queue_status(self, text: str, emoji: str) -> None:
+        if self._terminal_discord_failure:
+            return
         same_status = text == self._last_status_text and emoji == self._last_status_emoji
         if same_status and self._last_ack:
+            if self._last_ack.done and self._last_ack.status_code in {401, 403}:
+                self._terminal_discord_failure = True
+                return
             if self._last_ack.state in {AckState.QUEUED, AckState.SENT}:
+                if self._last_ack.state is AckState.SENT:
+                    self._managed_status = True
                 return
             if self.clock() < self._status_retry_at:
                 return
@@ -185,6 +215,31 @@ class MonitorRuntime:
         delay = STATUS_RETRY_COOLDOWN if self._status_attempts >= STATUS_RETRY_LIMIT else STATUS_RETRY_DELAY
         self._status_retry_at = self.clock() + delay
         self._last_ack = self.discord.submit(self.discord_token, text, emoji)
+        self._status_acks.append((self._last_ack, False))
+        self._status_acks = self._status_acks[-32:]
+        if self._last_ack.done and self._last_ack.state is AckState.SENT:
+            self._managed_status = True
+
+    def _submit_clear(self) -> Acknowledgement:
+        submit_clear = getattr(self.discord, "submit_owned_clear", None) or getattr(self.discord, "submit_clear", None)
+        ack = submit_clear(self.discord_token) if submit_clear else self.discord.clear(self.discord_token)
+        self._status_acks.append((ack, True))
+        self._status_acks = self._status_acks[-32:]
+        return ack
+
+    def _record_acknowledgements(self) -> None:
+        pending: list[tuple[Acknowledgement, bool]] = []
+        for ack, is_clear in self._status_acks:
+            if not ack.done:
+                pending.append((ack, is_clear))
+            elif ack.status_code in {401, 403}:
+                self._terminal_discord_failure = True
+            elif ack.state is AckState.SENT:
+                self._managed_status = not is_clear
+        self._status_acks = pending
+
+    def _has_pending_update(self) -> bool:
+        return any(not is_clear and not ack.done for ack, is_clear in self._status_acks)
 
     def run(self, *, stop_event: threading.Event | None = None) -> None:
         stop = stop_event or threading.Event()
@@ -193,8 +248,28 @@ class MonitorRuntime:
         try:
             while not stop.is_set():
                 now = self.clock()
+                self._record_acknowledgements()
                 if now >= next_poll_at:
                     polled = poll_playback(self.spotify, clock=self.clock)
+                    lyrics_ready_before_poll = False
+                    if polled.item:
+                        cached_before_poll = self.cache.peek(polled.item.identity)
+                        lyrics_ready_before_poll = bool(
+                            cached_before_poll
+                            and cached_before_poll.state is CacheState.READY
+                            and (
+                                cached_before_poll.completed_at is None
+                                or cached_before_poll.completed_at < polled.observed_at
+                            )
+                        )
+                    if (
+                        polled.item and not polled.progress_valid and self._current
+                        and self._current.identity == polled.identity
+                    ):
+                        polled = PlaybackSnapshot(
+                            polled.state, item=polled.item, progress_s=self.playback_clock.progress(),
+                            observed_at=polled.observed_at, progress_valid=False, position_usable=True,
+                        )
                     transition = self.state_machine.advance(polled)
                     next_poll_at = advance_deadline(next_poll_at, SYNC_CHECK_INTERVAL, now)
                     if polled.state is PlaybackState.ERROR:
@@ -212,8 +287,16 @@ class MonitorRuntime:
                         last_polled = polled
                         self.playback_clock.update(polled)
                         self._current = polled if polled.item else None
-                    if transition.should_clear:
-                        self._last_ack = self.discord.clear(self.discord_token)
+                    if polled.state is PlaybackState.IDLE and (self._managed_status or self._has_pending_update()) and not self._idle_clear_pending:
+                        self._last_ack = self._submit_clear()
+                        self._idle_clear_pending = True
+                    if polled.state is PlaybackState.IDLE and self._idle_clear_pending:
+                        if self._last_ack and self._last_ack.done:
+                            if self._last_ack.state is AckState.SENT:
+                                self._managed_status = False
+                                self._idle_clear_pending = False
+                            elif not self._terminal_discord_failure:
+                                self._last_ack = self._submit_clear()
                         self._last_status_text = None
                         self._last_status_emoji = None
                         self._status_attempts = 0
@@ -230,7 +313,11 @@ class MonitorRuntime:
                         self._ensure_item_jobs(polled.item)
                     if polled.item:
                         entry = self.cache.peek(polled.item.identity)
-                        if entry and entry.state is CacheState.READY:
+                        if (
+                            lyrics_ready_before_poll
+                            and entry and entry.state is CacheState.READY
+                            and polled.progress_valid
+                        ):
                             # This fresh poll proves the fetched lyrics and the newly
                             # anchored Spotify position belong to the same item.
                             self._lyrics_verified_identity = polled.item.identity
@@ -256,6 +343,11 @@ class MonitorRuntime:
                         # verification poll, not an idle loop, and must happen before
                         # the first fetched lyric is displayed.
                         continue
+                    if (entry and entry.state is CacheState.READY
+                            and self._lyrics_verified_identity != active.item.identity
+                            and not active.position_usable):
+                        self._lyrics_verification_requested_identity = active.item.identity
+                        continue
                     display_snapshot = PlaybackSnapshot(
                         last_polled.state,
                         item=active.item,
@@ -267,7 +359,7 @@ class MonitorRuntime:
                     if self._current and active.identity == self._current.identity:
                         self._queue_status(
                             text,
-                            mood_emoji(result, text=lyric, previous=self._last_status_emoji),
+                        mood_emoji(result, text=lyric),
                         )
                     self._maybe_prefetch(active.item, progress_s)
                     self._collect_art(active.item.identity)
@@ -304,13 +396,16 @@ class MonitorRuntime:
             if self._closed:
                 return
             self._closed = True
-        deadline = time.monotonic() + 15.0
-        try:
-            ack = self.discord.clear(self.discord_token, timeout=min(12.0, deadline - time.monotonic()))
-            if ack.state is not AckState.SENT:
-                log.warning("Discord status cleanup was not acknowledged: %s", ack.reason)
-        except Exception as exc:
-            log.warning("Discord status cleanup failed: %s", type(exc).__name__)
+        deadline = time.monotonic() + 5.0
+        self._record_acknowledgements()
+        if self._managed_status or self._has_pending_update():
+            try:
+                ack = self._submit_clear()
+                ack.wait(max(0.0, deadline - time.monotonic()))
+                if ack.state is not AckState.SENT:
+                    log.warning("Discord status cleanup was not acknowledged: %s", ack.reason)
+            except Exception as exc:
+                log.warning("Discord status cleanup failed: %s", type(exc).__name__)
         if not self.discord.shutdown(timeout=max(0.0, deadline - time.monotonic())):
             log.warning("Discord worker did not acknowledge shutdown before deadline")
         self.cache.clear()
@@ -328,12 +423,24 @@ def _build_spotify(config: dict[str, Any]) -> Any:
     from spotipy.cache_handler import CacheFileHandler
     from spotipy.oauth2 import SpotifyOAuth
 
-    cache_path = oauth_cache_path()
+    cache_path = oauth_cache_path(config)
 
     class SecureCacheFileHandler(CacheFileHandler):
         def save_token_to_cache(self, token_info: dict[str, Any]) -> None:
-            super().save_token_to_cache(token_info)
-            restrict_file_permissions(cache_path)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".oauth-", dir=cache_path.parent)
+            temp = Path(name)
+            try:
+                restrict_file_permissions(temp)
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    json.dump(token_info, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temp, cache_path)
+                restrict_file_permissions(cache_path)
+            except Exception:
+                temp.unlink(missing_ok=True)
+                raise
 
     if cache_path.exists():
         restrict_file_permissions(cache_path)
@@ -360,16 +467,21 @@ def main() -> int:
     data_dir.mkdir(parents=True, exist_ok=True)
     initialize_logging(data_dir)
     path = config_path()
-    root = Path(__file__).resolve().parent.parent
+    root = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
     legacy_path = root / "config.json"
     try:
         migrate_legacy_location(legacy_path, path)
         config = load_config(path)
     except (ConfigError, OSError, ValueError) as exc:
         print(f"Configuration error: {exc}")
-        return 2
+        print("Open Settings to repair the configuration; your next save will replace the invalid file.")
+        config = default_config()
     while True:
-        choice = main_menu()
+        try:
+            choice = main_menu()
+        except (KeyboardInterrupt, EOFError):
+            print("\nStopped.")
+            return 0
         if choice == "1":
             try:
                 config = validate_config(config, require_credentials=True)
@@ -387,15 +499,23 @@ def main() -> int:
             except KeyboardInterrupt:
                 print("\nStopped.")
             except Exception as exc:
-                log.exception("Monitor stopped after %s", type(exc).__name__)
+                log.error("Monitor stopped after %s", type(exc).__name__)
                 print(f"Monitor error: {type(exc).__name__}. See the application log.")
                 time.sleep(2)
         elif choice == "2":
-            edited = settings_menu(config)
+            try:
+                edited = settings_menu(config)
+            except (KeyboardInterrupt, EOFError):
+                print("\nSettings edit cancelled.")
+                continue
+            except RuntimeError as exc:
+                print(f"Settings input unavailable: {exc}")
+                continue
             try:
                 config = _save(path, edited)
                 print(f"Saved to {path}")
             except (ConfigError, OSError) as exc:
+                config = edited
                 print(f"Could not save settings: {exc}")
                 time.sleep(2)
         elif choice == "3":

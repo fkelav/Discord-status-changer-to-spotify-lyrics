@@ -62,6 +62,21 @@ def test_schema_validation_rejects_invalid_values(mutation):
         validate_config(data)
 
 
+@pytest.mark.parametrize("uri", ["http://example.com/callback", "http://localhost:23435/callback", "http://localhost:bad/callback", "http://user@localhost/callback", "https://example.com:99999/callback"])
+def test_redirect_uri_rejects_unsafe_or_malformed(uri):
+    data = credentials()
+    data["SPOTIPY_REDIRECT_URI"] = uri
+    with pytest.raises(ConfigError):
+        validate_config(data)
+
+
+@pytest.mark.parametrize("uri", ["http://127.0.0.1:23435/callback", "http://[::1]:23435/callback", "https://example.com/callback"])
+def test_redirect_uri_accepts_loopback_http_and_https(uri):
+    data = credentials()
+    data["SPOTIPY_REDIRECT_URI"] = uri
+    assert validate_config(data)["SPOTIPY_REDIRECT_URI"] == uri
+
+
 def test_atomic_write_does_not_replace_destination_on_permission_failure(tmp_path):
     path = tmp_path / "config.json"
     path.write_text("original", encoding="utf-8")

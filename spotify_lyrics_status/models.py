@@ -29,6 +29,8 @@ class PlaybackSnapshot:
     progress_s: float = 0.0
     observed_at: float = 0.0
     error: str | None = None
+    progress_valid: bool = True
+    position_usable: bool = True
 
     @property
     def identity(self) -> str | None:
